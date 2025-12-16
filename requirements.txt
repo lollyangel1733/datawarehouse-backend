@@ -1,0 +1,6 @@
+Flask==3.0.0
+flasgger==0.9.7.1      # Swagger 文档生成工具
+psycopg2-binary==2.9.9 # PG 驱动
+neo4j==5.14.1          # Neo4j 驱动
+# pyspark==3.5.0       # Spark (本地开发如果没配Spark环境可以先注释掉)
+pandas==2.1.4
