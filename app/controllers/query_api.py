@@ -227,6 +227,43 @@ def stats_complex_filter():
         return error_response(e)
 
 
+@query_bp.route('/stats/popular-combos', methods=['GET'])
+def stats_popular_combos():
+    """
+    2.9 最受关注的演员组合排行 (基于评论数)
+    ---
+    parameters:
+      - name: engine
+        in: query
+        required: true
+        type: string
+        enum: ['pg', 'spark', 'neo4j']
+      - name: size
+        in: query
+        required: true
+        type: integer
+        enum: [2, 3]
+        description: 组合人数 (2人组或3人组)
+      - name: genre
+        in: query
+        type: string
+        description: 限定电影类别 (可选)
+      - name: limit
+        in: query
+        type: integer
+        default: 10
+    """
+    try:
+        engine = request.args.get('engine', 'pg')
+        size = int(request.args.get('size', 2))
+        genre = request.args.get('genre', None) # None 表示不限类别
+        limit = int(request.args.get('limit', 10))
+        
+        # 调用 Service 对应方法
+        result_data = get_service(engine).query_popular_combos(size, genre, limit)
+        return build_response(data=result_data)
+    except Exception as e:
+        return error_response(e)
 # --- 3. 数据血缘与详细信息 ---
 
 @query_bp.route('/lineage/movie/<movie_id>', methods=['GET'])
