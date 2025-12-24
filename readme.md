@@ -1,73 +1,112 @@
-### 项目架构与开发指南
+# 🎬 电影数据仓库 (Movie Warehouse)
 
----
+基于 PostgreSQL, Spark, Neo4j 的多引擎电影数据仓库对比系统。
 
-#### 🚀 电影数据仓库项目 - 后端开发指南
+## 📁 项目结构
 
-
-#### 📂 1. 项目结构与你的地盘
-我们采用 **Flask** 框架，核心原则是：**Controller 负责接客，Service 负责干活**。
-
-```text
-MovieWarehouse/
+```
+movie_warehouse/
+├── run.py                          # 应用启动入口
+├── requirements.txt                # 依赖清单
 ├── app/
+│   ├── __init__.py                 # Flask 应用工厂
 │   ├── controllers/
-│   │   └── query_api.py    # [严禁修改] 我(Member A)已经写好了所有接口入口，大家别动这个文件。
-│   │
-│   ├── services/           # [核心开发区] 这里是大家写代码的地方
-│   │   ├── pg_service.py     -> Member A (我) 负责
-│   │   ├── spark_service.py  -> Member B (大数据) 负责
-│   │   └── neo4j_service.py  -> Member C (图数据库) 负责
-│   │
+│   │   ├── __init__.py
+│   │   └── query_api.py            # API 接口定义 (含 Swagger 文档)
+│   ├── services/
+│   │   ├── __init__.py
+│   │   ├── pg_service.py           # ✅ PostgreSQL 服务 (已完成)
+│   │   ├── spark_service.py        # 📝 Spark 服务 (占位)
+│   │   └── neo4j_service.py        # 📝 Neo4j 服务 (占位)
 │   └── utils/
-│       └── timer.py        # 自动计时器，大家的方法都要加上 @measure_time 装饰器
-│
-├── config.py               # 数据库账号密码配置
-└── run.py                  # 启动文件
+│       ├── __init__.py
+│       └── timer.py                # 计时工具
 ```
 
-#### 🛠️ 2. 你们需要做什么？
+## 🚀 快速启动
 
-**Member B (Spark) & Member C (Neo4j):**
-你们不需要管 HTTP 请求怎么处理，只需要在你们对应的 `_service.py` 文件里，把**空函数填满**。
+### 1. 安装依赖
 
-举个例子，`query_by_time(granularity)` 这个函数：
-1.  **Member B** 在 `spark_service.py` 里写 SparkSQL 代码查 Hive/Parquet。
-2.  **Member C** 在 `neo4j_service.py` 里写 Cypher 语句查图库。
-3.  **Member A** 在 `pg_service.py` 里写 SQL 查 Postgres。
+```bash
+pip install -r requirements.txt
+```
 
-#### ⚠️ 3. 必须遵守的“三大纪律” (Consistency Rules)
+### 2. 配置数据库
 
-为了防止最后整合时报错，请务必遵守：
+编辑 `app/services/pg_service.py` 中的 `DB_CONFIG`:
 
-**规则一：方法名必须完全一致**
-如果我在 `pg_service.py` 里叫 `query_director_stats`，你们的文件里也必须叫这个名字，**一个字母都不能差**。因为 Controller 是动态调用的。
-
-**规则二：返回数据结构必须统一**
-前端不管你是 Spark 还是 Neo4j，他只认一种格式。
-所有查询函数返回的 `data` 必须是一个**列表 (List of Dictionaries)**。
-*   ❌ 错误: `return "2005年有100部电影"`
-*   ✅ 正确: `return [{"year": 2005, "count": 100}]`
-
-**规则三：一定要加计时装饰器**
-这次作业的核心是“性能比对”。你们写的每个查询函数上方，必须加上 `@measure_time`。
 ```python
-from app.utils.timer import measure_time
-
-class SparkService:
-    @staticmethod
-    @measure_time   # <--- 别忘了这个！它会自动计算函数运行时间并塞到返回结果里
-    def query_by_time(granularity):
-        # 你的代码...
+DB_CONFIG = {
+    "dbname": "movie",
+    "user": "postgres",
+    "password": "0000",
+    "host": "223.6.249.247",
+    "port": 5432
+}
 ```
 
-#### 🔧 4. 开发环境建议
+### 3. 启动服务
 
-*   **Member B (Spark)**: 
-    *   在 Windows 上跑 Spark 很难受。建议你在本地写好 PySpark 脚本，确认逻辑能跑通，然后把代码粘贴到 `spark_service.py` 里。
-    *   注意：不要每次请求都 `SparkSession.builder...`，这样会极慢。我们会在 `SparkService` 初始化时建好全局 Session。
+```bash
+python run.py
+```
 
-*   **Member C (Neo4j)**:
-    *   确保你的 Cypher 语句在 Neo4j Browser 里能跑通，再复制到 Python 代码里。
-    *   Python 驱动返回的 Result 对象不能直接 JSON 序列化，记得把结果转成 Python 的 `list` 或 `dict`。
+### 4. 访问 API 文档
 
+打开浏览器访问: http://localhost:8080/docs/
+
+## 📚 API 接口列表
+
+| 接口 | 方法 | 说明 |
+|------|------|------|
+| `/api/v1/stats/movies-by-time` | GET | 按时间统计电影数量 |
+| `/api/v1/stats/movie-versions` | GET | 查询电影版本数 |
+| `/api/v1/stats/director-works` | GET | 导演作品统计 |
+| `/api/v1/stats/actor-works` | GET | 演员参演统计 |
+| `/api/v1/stats/collaborations` | GET | 合作关系查询 (核心对比点) |
+| `/api/v1/stats/genres` | GET | 类别统计 |
+| `/api/v1/stats/high-rated` | GET | 高评分电影查询 |
+| `/api/v1/stats/complex-filter` | POST | 多条件组合筛选 |
+| `/api/v1/stats/popular-combos` | GET | 演员组合排行 |
+| `/api/v1/lineage/movie/{id}` | GET | 电影血缘追踪 |
+| `/api/v1/lineage/summary` | GET | ETL 统计总览 |
+| `/api/v1/system/logs` | GET | 查询日志 |
+
+## 🔧 通用参数
+
+所有统计接口都支持 `engine` 参数：
+
+- `pg` - PostgreSQL (默认)
+- `spark` - Spark SQL
+- `neo4j` - Neo4j
+
+## 📊 返回格式
+
+```json
+{
+  "code": 200,
+  "message": "success",
+  "data": {
+    "engine": "pg",
+    "execution_time_ms": 145.32,
+    "results": [...],
+    "movies": [...]
+  }
+}
+```
+
+## 👥 开发分工
+
+| 成员 | 负责模块 |
+|------|----------|
+| Member A | 后端框架、Controller、PGService |
+| Member B | Neo4jService |
+| Member C | SparkService |
+| Member D | 前端开发 |
+
+## 📝 开发规范
+
+1. **方法命名**: Service 方法名必须与 Controller 调用一致
+2. **返回格式**: 必须返回 JSON 可序列化的字典/列表
+3. **分页支持**: 明细数据需支持 `page` 和 `page_size` 参数
+4. **执行时间**: 使用 `@measure_time_with_result` 装饰器自动记录
