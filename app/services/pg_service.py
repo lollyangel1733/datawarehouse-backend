@@ -17,7 +17,7 @@ DB_CONFIG = {
     "user": "postgres",
     "password": "0000",
     "host": "223.6.249.247",
-    "port": 5432
+    "port": 5432,
 }
 
 
@@ -26,25 +26,27 @@ def measure_time_with_result(func):
     装饰器：测量函数执行时间，并将结果包装成标准响应格式
     返回: {"engine": "pg", "execution_time_ms": xxx, "results": [...], ...}
     """
+
     @wraps(func)
     def wrapper(*args, **kwargs):
         start_time = time.perf_counter()
         result = func(*args, **kwargs)
         end_time = time.perf_counter()
         execution_time_ms = round((end_time - start_time) * 1000, 2)
-        
+
         # 如果返回的已经是字典且包含 results，直接添加时间
         if isinstance(result, dict):
             result["engine"] = "pg"
             result["execution_time_ms"] = execution_time_ms
             return result
-        
+
         # 否则包装成标准格式
         return {
             "engine": "pg",
             "execution_time_ms": execution_time_ms,
-            "results": result if result else []
+            "results": result if result else [],
         }
+
     return wrapper
 
 
@@ -89,19 +91,21 @@ class PGService:
         return f"http://amazon.com/dp/{asin}"
 
     @staticmethod
-    def _format_movies_list(rows, title_key='title', asin_key='asin'):
+    def _format_movies_list(rows, title_key="title", asin_key="asin"):
         """
         将查询结果格式化为 movies 列表
         格式: [{"title": "xxx", "urls": ["http://amazon.com/dp/xxx"]}]
         """
         movies = []
         for row in rows:
-            title = row.get(title_key, 'Unknown')
-            asin = row.get(asin_key, '')
-            movies.append({
-                "title": title,
-                "urls": [PGService._build_amazon_url(asin)] if asin else []
-            })
+            title = row.get(title_key, "Unknown")
+            asin = row.get(asin_key, "")
+            movies.append(
+                {
+                    "title": title,
+                    "urls": [PGService._build_amazon_url(asin)] if asin else [],
+                }
+            )
         return movies
 
     # =========================================================================
@@ -109,15 +113,15 @@ class PGService:
     # =========================================================================
     @staticmethod
     @measure_time_with_result
-    def query_by_time(granularity='year', time_value=None, limit=10):
+    def query_by_time(granularity="year", time_value=None, limit=10):
         """
         按时间粒度统计电影数量
-        
+
         Args:
             granularity: 时间粒度 (year/month/quarter/day_of_week)
             time_value: 指定时间点筛选 (如 2005, 2005-07, Q3, Tuesday)
             limit: 返回电影明细条数
-        
+
         Returns:
             {
                 "engine": "pg",
@@ -127,11 +131,13 @@ class PGService:
             }
         """
         # 根据粒度选择分组字段
-        if granularity == 'month':
+        if granularity == "month":
             group_expr = "TO_CHAR(release_date, 'YYYY-MM')"
-        elif granularity == 'quarter':
-            group_expr = "CONCAT(release_year, '-Q', EXTRACT(QUARTER FROM release_date))"
-        elif granularity == 'day_of_week':
+        elif granularity == "quarter":
+            group_expr = (
+                "CONCAT(release_year, '-Q', EXTRACT(QUARTER FROM release_date))"
+            )
+        elif granularity == "day_of_week":
             group_expr = "TO_CHAR(release_date, 'Day')"
         else:  # year
             group_expr = "CAST(release_year AS TEXT)"
@@ -153,32 +159,36 @@ class PGService:
             WHERE release_date IS NOT NULL
         """
         params = []
-        
+
         if time_value:
-            if granularity == 'year':
+            if granularity == "year":
                 movies_sql += " AND release_year = %s"
                 params.append(int(time_value))
-            elif granularity == 'month':
+            elif granularity == "month":
                 movies_sql += " AND TO_CHAR(release_date, 'YYYY-MM') = %s"
                 params.append(time_value)
-            elif granularity == 'quarter':
+            elif granularity == "quarter":
                 # 解析 2005-Q3 格式
-                if '-Q' in str(time_value):
-                    year, quarter = str(time_value).split('-Q')
+                if "-Q" in str(time_value):
+                    year, quarter = str(time_value).split("-Q")
                     movies_sql += " AND release_year = %s AND EXTRACT(QUARTER FROM release_date) = %s"
                     params.extend([int(year), int(quarter)])
-            elif granularity == 'day_of_week':
+            elif granularity == "day_of_week":
                 movies_sql += " AND TRIM(TO_CHAR(release_date, 'Day')) ILIKE %s"
                 params.append(f"%{time_value}%")
-        
-        movies_sql += " ORDER BY release_year DESC, avg_score DESC NULLS LAST LIMIT %s"
+
+        movies_sql += (
+            " ORDER BY release_year DESC, avg_score DESC NULLS LAST, title ASC LIMIT %s"
+        )
         params.append(limit)
-        
-        movies_rows = PGService._execute_query(movies_sql, tuple(params) if params else None)
-        
+
+        movies_rows = PGService._execute_query(
+            movies_sql, tuple(params) if params else None
+        )
+
         return {
             "results": stats_results or [],
-            "movies": PGService._format_movies_list(movies_rows or [])
+            "movies": PGService._format_movies_list(movies_rows or []),
         }
 
     # =========================================================================
@@ -186,15 +196,15 @@ class PGService:
     # =========================================================================
     @staticmethod
     @measure_time_with_result
-    def query_movie_versions(title='', page=1, page_size=20):
+    def query_movie_versions(title="", page=1, page_size=20):
         """
         查询电影版本数量
-        
+
         Args:
             title: 电影名称 (模糊搜索)
             page: 页码
             page_size: 每页条数
-        
+
         Returns:
             {
                 "engine": "pg",
@@ -206,7 +216,7 @@ class PGService:
             }
         """
         offset = (page - 1) * page_size
-        
+
         # 统计总数
         count_sql = """
             SELECT COUNT(*) AS total
@@ -214,8 +224,8 @@ class PGService:
             WHERE title ILIKE %s
         """
         count_result = PGService._execute_query(count_sql, (f"%{title}%",))
-        total = count_result[0]['total'] if count_result else 0
-        
+        total = count_result[0]["total"] if count_result else 0
+
         # 查询数据
         sql = """
             SELECT 
@@ -230,21 +240,23 @@ class PGService:
             LIMIT %s OFFSET %s
         """
         rows = PGService._execute_query(sql, (f"%{title}%", page_size, offset))
-        
+
         # 格式化结果
         results = []
         for row in rows or []:
-            results.append({
-                "title": row['title'],
-                "version_count": row['version_count'] or 1,
-                "urls": [PGService._build_amazon_url(row['asin'])]
-            })
-        
+            results.append(
+                {
+                    "title": row["title"],
+                    "version_count": row["version_count"] or 1,
+                    "urls": [PGService._build_amazon_url(row["asin"])],
+                }
+            )
+
         return {
             "results": results,
             "total": total,
             "page": page,
-            "page_size": page_size
+            "page_size": page_size,
         }
 
     # =========================================================================
@@ -252,15 +264,15 @@ class PGService:
     # =========================================================================
     @staticmethod
     @measure_time_with_result
-    def query_director_stats(director_name='', page=1, page_size=20):
+    def query_director_stats(director_name="", page=1, page_size=20):
         """
         导演作品统计
-        
+
         Args:
             director_name: 导演名字 (为空返回 Top N 高产导演)
             page: 页码
             page_size: 每页条数
-        
+
         Returns:
             {
                 "engine": "pg",
@@ -270,7 +282,7 @@ class PGService:
             }
         """
         offset = (page - 1) * page_size
-        
+
         if not director_name:
             # 返回高产导演排行
             sql = """
@@ -284,11 +296,8 @@ class PGService:
                 LIMIT %s OFFSET %s
             """
             results = PGService._execute_query(sql, (page_size, offset))
-            return {
-                "results": results or [],
-                "movies": []
-            }
-        
+            return {"results": results or [], "movies": []}
+
         # 查询指定导演的统计
         stats_sql = """
             SELECT 
@@ -299,8 +308,10 @@ class PGService:
             WHERE p.cleaned_name = LOWER(%s) OR p.person_name ILIKE %s
             GROUP BY p.person_name
         """
-        stats_results = PGService._execute_query(stats_sql, (director_name, f"%{director_name}%"))
-        
+        stats_results = PGService._execute_query(
+            stats_sql, (director_name, f"%{director_name}%")
+        )
+
         # 查询该导演的电影列表
         movies_sql = """
             SELECT DISTINCT
@@ -316,15 +327,14 @@ class PGService:
             LIMIT %s OFFSET %s
         """
         movies_rows = PGService._execute_query(
-            movies_sql, 
-            (director_name, f"%{director_name}%", page_size, offset)
+            movies_sql, (director_name, f"%{director_name}%", page_size, offset)
         )
-        
+
         return {
             "results": stats_results or [],
             "movies": PGService._format_movies_list(movies_rows or []),
             "page": page,
-            "page_size": page_size
+            "page_size": page_size,
         }
 
     # =========================================================================
@@ -332,15 +342,15 @@ class PGService:
     # =========================================================================
     @staticmethod
     @measure_time_with_result
-    def query_actor_stats(actor_name='', page=1, page_size=20):
+    def query_actor_stats(actor_name="", page=1, page_size=20):
         """
         演员参演统计
-        
+
         Args:
             actor_name: 演员名字
             page: 页码
             page_size: 每页条数
-        
+
         Returns:
             {
                 "engine": "pg",
@@ -350,7 +360,7 @@ class PGService:
             }
         """
         offset = (page - 1) * page_size
-        
+
         if not actor_name:
             # 返回高产演员排行
             sql = """
@@ -365,11 +375,8 @@ class PGService:
                 LIMIT %s OFFSET %s
             """
             results = PGService._execute_query(sql, (page_size, offset))
-            return {
-                "results": results or [],
-                "movies": []
-            }
-        
+            return {"results": results or [], "movies": []}
+
         # 查询指定演员的统计
         stats_sql = """
             SELECT 
@@ -381,8 +388,10 @@ class PGService:
             WHERE p.cleaned_name = LOWER(%s) OR p.person_name ILIKE %s
             GROUP BY p.person_name
         """
-        stats_results = PGService._execute_query(stats_sql, (actor_name, f"%{actor_name}%"))
-        
+        stats_results = PGService._execute_query(
+            stats_sql, (actor_name, f"%{actor_name}%")
+        )
+
         # 查询该演员的电影列表
         movies_sql = """
             SELECT DISTINCT
@@ -398,15 +407,14 @@ class PGService:
             LIMIT %s OFFSET %s
         """
         movies_rows = PGService._execute_query(
-            movies_sql,
-            (actor_name, f"%{actor_name}%", page_size, offset)
+            movies_sql, (actor_name, f"%{actor_name}%", page_size, offset)
         )
-        
+
         return {
             "results": stats_results or [],
             "movies": PGService._format_movies_list(movies_rows or []),
             "page": page,
-            "page_size": page_size
+            "page_size": page_size,
         }
 
     # =========================================================================
@@ -414,15 +422,15 @@ class PGService:
     # =========================================================================
     @staticmethod
     @measure_time_with_result
-    def query_collaborations(c_type='actor_actor', min_count=3, limit=50):
+    def query_collaborations(c_type="actor_actor", min_count=3, limit=50):
         """
         查询经常合作的组合
-        
+
         Args:
             c_type: 合作类型 (actor_actor / director_actor)
             min_count: 最少合作次数
             limit: 返回条数
-        
+
         Returns:
             {
                 "engine": "pg",
@@ -435,7 +443,7 @@ class PGService:
                 }]
             }
         """
-        if c_type == 'director_actor':
+        if c_type == "director_actor":
             # 导演-演员合作
             sql = """
                 WITH collab AS (
@@ -485,14 +493,14 @@ class PGService:
                 ORDER BY c.collab_count DESC
                 LIMIT %s
             """
-        
+
         rows = PGService._execute_query(sql, (min_count, limit))
-        
+
         # 格式化结果，包含合作电影信息
         results = []
         for row in rows or []:
-            asin_list = row.get('asin_list', [])
-            
+            asin_list = row.get("asin_list", [])
+
             # 获取电影详情 (取前5部)
             movies = []
             if asin_list:
@@ -504,14 +512,16 @@ class PGService:
                 """
                 movies_rows = PGService._execute_query(movies_sql, (sample_asins,))
                 movies = PGService._format_movies_list(movies_rows or [])
-            
-            results.append({
-                "person1": row['person1'],
-                "person2": row['person2'],
-                "collab_count": row['collab_count'],
-                "movies": movies
-            })
-        
+
+            results.append(
+                {
+                    "person1": row["person1"],
+                    "person2": row["person2"],
+                    "collab_count": row["collab_count"],
+                    "movies": movies,
+                }
+            )
+
         return {"results": results}
 
     # =========================================================================
@@ -522,18 +532,6 @@ class PGService:
     def query_genre_stats(genre_name=None, limit=10):
         """
         电影类别统计
-        
-        Args:
-            genre_name: 指定类别 (可选，用于获取该类别电影)
-            limit: 电影明细条数
-        
-        Returns:
-            {
-                "engine": "pg",
-                "execution_time_ms": xxx,
-                "results": [{"genre": "Action", "count": 15000}],
-                "movies": [{"title": "xxx", "urls": [...]}]
-            }
         """
         # 统计各类别数量
         stats_sql = """
@@ -546,7 +544,7 @@ class PGService:
             ORDER BY count DESC
         """
         stats_results = PGService._execute_query(stats_sql)
-        
+
         # 获取示例电影
         movies = []
         if genre_name:
@@ -556,10 +554,12 @@ class PGService:
                 JOIN dw.bridge_movie_genre bg ON f.asin = bg.asin
                 JOIN dw.dim_genre g ON bg.genre_id = g.genre_id
                 WHERE g.genre_name ILIKE %s
-                ORDER BY f.avg_score DESC NULLS LAST
+                ORDER BY f.avg_score DESC NULLS LAST, f.title ASC
                 LIMIT %s
             """
-            movies_rows = PGService._execute_query(movies_sql, (f"%{genre_name}%", limit))
+            movies_rows = PGService._execute_query(
+                movies_sql, (f"%{genre_name}%", limit)
+            )
             movies = PGService._format_movies_list(movies_rows or [])
         else:
             # 默认取评分最高的电影
@@ -567,16 +567,13 @@ class PGService:
                 SELECT title, asin
                 FROM dw.fact_movie
                 WHERE avg_score IS NOT NULL
-                ORDER BY avg_score DESC
+                ORDER BY avg_score DESC NULLS LAST, title ASC
                 LIMIT %s
             """
             movies_rows = PGService._execute_query(movies_sql, (limit,))
             movies = PGService._format_movies_list(movies_rows or [])
-        
-        return {
-            "results": stats_results or [],
-            "movies": movies
-        }
+
+        return {"results": stats_results or [], "movies": movies}
 
     # =========================================================================
     # 2.7 高评分电影查询
@@ -586,39 +583,22 @@ class PGService:
     def query_high_rated(min_score=4.5, page=1, page_size=20):
         """
         高评分电影查询
-        
-        Args:
-            min_score: 最低评分 (0.0-5.0)
-            page: 页码
-            page_size: 每页条数
-        
-        Returns:
-            {
-                "engine": "pg",
-                "execution_time_ms": xxx,
-                "results": [{
-                    "title": "The Shawshank Redemption",
-                    "avg_score": 4.9,
-                    "review_count": 5000,
-                    "urls": [...]
-                }],
-                "total": 100,
-                "page": 1,
-                "page_size": 20
-            }
         """
         offset = (page - 1) * page_size
-        
-        # 统计总数
+
+        # 统计总数 (增加 <= 5.0 过滤脏数据，与 Spark 对齐)
         count_sql = """
             SELECT COUNT(*) AS total
             FROM dw.fact_movie
-            WHERE avg_score >= %s
+            WHERE avg_score >= %s AND avg_score <= 5.0
         """
         count_result = PGService._execute_query(count_sql, (min_score,))
-        total = count_result[0]['total'] if count_result else 0
-        
+        total = count_result[0]["total"] if count_result else 0
+
         # 查询数据
+        # 增加 <= 5.0 过滤
+        # ORDER BY 使用 dw.fact_movie.avg_score (原表列)，
+        #       避免使用 SELECT 别名 avg_score (这是 ROUND 后的值)，防止因精度丢失导致排序顺序与 Spark 不一致。
         sql = """
             SELECT 
                 title,
@@ -627,27 +607,29 @@ class PGService:
                 source_count AS review_count,
                 release_year
             FROM dw.fact_movie
-            WHERE avg_score >= %s
-            ORDER BY avg_score DESC, source_count DESC NULLS LAST
+            WHERE avg_score >= %s AND avg_score <= 5.0
+            ORDER BY dw.fact_movie.avg_score DESC, source_count DESC NULLS LAST, title ASC
             LIMIT %s OFFSET %s
         """
         rows = PGService._execute_query(sql, (min_score, page_size, offset))
-        
+
         # 格式化结果
         results = []
         for row in rows or []:
-            results.append({
-                "title": row['title'],
-                "avg_score": float(row['avg_score']) if row['avg_score'] else 0,
-                "review_count": row['review_count'] or 0,
-                "urls": [PGService._build_amazon_url(row['asin'])]
-            })
-        
+            results.append(
+                {
+                    "title": row["title"],
+                    "avg_score": float(row["avg_score"]) if row["avg_score"] else 0.0,
+                    "review_count": row["review_count"] or 0,
+                    "urls": [PGService._build_amazon_url(row["asin"])],
+                }
+            )
+
         return {
             "results": results,
             "total": total,
             "page": page,
-            "page_size": page_size
+            "page_size": page_size,
         }
 
     # =========================================================================
@@ -658,98 +640,77 @@ class PGService:
     def query_complex_filter(filters):
         """
         多条件组合筛选
-        
-        Args:
-            filters: {
-                'year': 2005,
-                'genre': 'Action',
-                'min_score': 4.0,
-                'director': 'Steven Spielberg',
-                'page': 1,
-                'limit': 20
-            }
-        
-        Returns:
-            {
-                "engine": "pg",
-                "execution_time_ms": xxx,
-                "results": [{
-                    "title": "War of the Worlds",
-                    "year": 2005,
-                    "score": 4.2,
-                    "genre": "Action",
-                    "director": "Steven Spielberg",
-                    "urls": [...]
-                }],
-                "total": 100,
-                "page": 1,
-                "limit": 20
-            }
         """
-        page = int(filters.get('page', 1))
-        limit = int(filters.get('limit', 20))
+        page = int(filters.get("page", 1))
+        limit = int(filters.get("limit", 20))
         offset = (page - 1) * limit
 
         # 动态构建 SQL
-        select_fields = [
-            "DISTINCT f.asin",
-            "f.title",
-            "f.release_year AS year",
-            "ROUND(f.avg_score::numeric, 1) AS score"
-        ]
+        select_fields = ["DISTINCT f.asin", "f.title", "f.release_year", "f.avg_score"]
         from_clause = "FROM dw.fact_movie f"
         joins = []
         where_clauses = ["1=1"]
         params = []
 
         # 类别条件
-        if filters.get('genre'):
-            joins.append("""
+        if filters.get("genre"):
+            joins.append(
+                """
                 JOIN dw.bridge_movie_genre bg ON f.asin = bg.asin
                 JOIN dw.dim_genre g ON bg.genre_id = g.genre_id
-            """)
+            """
+            )
             select_fields.append("g.genre_name AS genre")
             where_clauses.append("g.genre_name ILIKE %s")
             params.append(f"%{filters['genre']}%")
         else:
             # 子查询获取第一个类别
-            select_fields.append("""
+            select_fields.append(
+                """
                 (SELECT g2.genre_name FROM dw.bridge_movie_genre bg2 
                  JOIN dw.dim_genre g2 ON bg2.genre_id = g2.genre_id 
                  WHERE bg2.asin = f.asin LIMIT 1) AS genre
-            """)
+            """
+            )
 
         # 导演条件
-        if filters.get('director'):
-            joins.append("""
+        if filters.get("director"):
+            joins.append(
+                """
                 JOIN dw.bridge_movie_director bd ON f.asin = bd.asin
                 JOIN dw.dim_person pd ON bd.person_id = pd.person_id
-            """)
+            """
+            )
             select_fields.append("pd.person_name AS director")
             where_clauses.append("pd.person_name ILIKE %s")
             params.append(f"%{filters['director']}%")
         else:
             # 子查询获取第一个导演
-            select_fields.append("""
+            select_fields.append(
+                """
                 (SELECT pd2.person_name FROM dw.bridge_movie_director bd2 
                  JOIN dw.dim_person pd2 ON bd2.person_id = pd2.person_id 
                  WHERE bd2.asin = f.asin LIMIT 1) AS director
-            """)
+            """
+            )
 
         # 年份条件
-        if filters.get('year'):
+        if filters.get("year"):
             where_clauses.append("f.release_year = %s")
-            params.append(int(filters['year']))
+            params.append(int(filters["year"]))
 
         # 评分条件
-        if filters.get('min_score'):
+        if filters.get("min_score"):
             where_clauses.append("f.avg_score >= %s")
-            params.append(float(filters['min_score']))
+            params.append(float(filters["min_score"]))
+
+        # 脏数据过滤
+        where_clauses.append("f.avg_score <= 5.0")
 
         # 构建完整 SQL
         joins_str = " ".join(joins)
         where_str = " AND ".join(where_clauses)
-        
+
         # 统计总数
         count_sql = f"""
             SELECT COUNT(DISTINCT f.asin) AS total
@@ -758,7 +719,7 @@ class PGService:
             WHERE {where_str}
         """
         count_result = PGService._execute_query(count_sql, tuple(params))
-        total = count_result[0]['total'] if count_result else 0
+        total = count_result[0]["total"] if count_result else 0
 
         # 查询数据
         final_sql = f"""
@@ -766,7 +727,7 @@ class PGService:
             {from_clause}
             {joins_str}
             WHERE {where_str}
-            ORDER BY f.release_year DESC NULLS LAST, f.avg_score DESC NULLS LAST
+            ORDER BY f.release_year DESC NULLS LAST, f.avg_score DESC NULLS LAST, f.title ASC
             LIMIT %s OFFSET %s
         """
         params.extend([limit, offset])
@@ -775,21 +736,22 @@ class PGService:
         # 格式化结果
         results = []
         for row in rows or []:
-            results.append({
-                "title": row.get('title'),
-                "year": row.get('year'),
-                "score": float(row['score']) if row.get('score') else None,
-                "genre": row.get('genre'),
-                "director": row.get('director'),
-                "urls": [PGService._build_amazon_url(row['asin'])]
-            })
+            # 在 Python 代码中处理字段映射和舍入
+            raw_score = row.get("avg_score")
+            results.append(
+                {
+                    "title": row.get("title"),
+                    "year": row.get("release_year"),  # 映射回 API 要求的 key
+                    "score": (
+                        round(float(raw_score), 1) if raw_score is not None else 0.0
+                    ),  # Python 处理 Round
+                    "genre": row.get("genre"),
+                    "director": row.get("director"),
+                    "urls": [PGService._build_amazon_url(row["asin"])],
+                }
+            )
 
-        return {
-            "results": results,
-            "total": total,
-            "page": page,
-            "limit": limit
-        }
+        return {"results": results, "total": total, "page": page, "limit": limit}
 
     # =========================================================================
     # 2.9 最受关注的演员组合排行
@@ -797,33 +759,26 @@ class PGService:
     @staticmethod
     @measure_time_with_result
     def query_popular_combos(size=2, genre=None, limit=10):
-        """
-        最受关注的演员组合排行
-        
-        Args:
-            size: 组合人数 (2 或 3)
-            genre: 限定类别 (可选)
-            limit: 返回条数
-        
-        Returns:
-            {
-                "engine": "pg",
-                "execution_time_ms": xxx,
-                "results": [{
-                    "combo": ["Actor A", "Actor B"],
-                    "review_count_total": 25000,
-                    "movies": [{"title": "xxx", "urls": [...]}]
-                }]
-            }
-        """
-        # 定义脏数据黑名单
-        blacklist = (
-            'report', 'read more', 'verified purchase', 'helpful',
-            'comment', 'people found this helpful', 'one person found this helpful',
-            'see all reviews', 'top reviews', 'reviewed in'
+        # 1. 黑名单
+        blacklist_terms = [
+            "%%stars%%",
+            "%%review%%",
+            "%%purchase%%",
+            "%%helpful%%",
+            "%%comment%%",
+            "%%people found%%",
+            "%%read more%%",
+            "%%edition%%",
+            "%%verified%%",
+            "%%author%%",
+            "%%translate%%",
+            "%%2025%%",
+            "%%report%%",
+        ]
+        filter_sql = " AND " + " AND ".join(
+            [f"p.person_name NOT ILIKE '{term}'" for term in blacklist_terms]
         )
 
-        # 构建通用的 JOIN 和 WHERE 条件
         genre_join = ""
         genre_where = ""
         if genre:
@@ -833,7 +788,9 @@ class PGService:
             """
             genre_where = "AND dg.genre_name ILIKE %s"
 
+        params = []
         if size == 2:
+            # ORDER BY 使用 LEAST/GREATEST 强制按字母序排序
             sql = f"""
                 WITH combo_stats AS (
                     SELECT 
@@ -846,17 +803,20 @@ class PGService:
                     JOIN dw.dim_person p1 ON t1.person_id = p1.person_id
                     JOIN dw.dim_person p2 ON t2.person_id = p2.person_id
                     {genre_join}
-                    WHERE p1.cleaned_name NOT IN %s 
-                      AND p2.cleaned_name NOT IN %s
+                    WHERE 1=1 
+                      {filter_sql.replace('p.', 'p1.')}
+                      {filter_sql.replace('p.', 'p2.')}
                       {genre_where}
                     GROUP BY p1.person_name, p2.person_name
                 )
                 SELECT actor1, actor2, review_count_total, asin_list
                 FROM combo_stats
-                ORDER BY review_count_total DESC
+                ORDER BY 
+                    review_count_total DESC, 
+                    LEAST(actor1, actor2) ASC, 
+                    GREATEST(actor1, actor2) ASC
                 LIMIT %s
             """
-            params = [blacklist, blacklist]
             if genre:
                 params.append(f"%{genre}%")
             params.append(limit)
@@ -877,18 +837,20 @@ class PGService:
                     JOIN dw.dim_person p2 ON t2.person_id = p2.person_id
                     JOIN dw.dim_person p3 ON t3.person_id = p3.person_id
                     {genre_join}
-                    WHERE p1.cleaned_name NOT IN %s 
-                      AND p2.cleaned_name NOT IN %s
-                      AND p3.cleaned_name NOT IN %s
+                    WHERE 1=1
+                      {filter_sql.replace('p.', 'p1.')}
+                      {filter_sql.replace('p.', 'p2.')}
+                      {filter_sql.replace('p.', 'p3.')}
                       {genre_where}
                     GROUP BY p1.person_name, p2.person_name, p3.person_name
                 )
                 SELECT actor1, actor2, actor3, review_count_total, asin_list
                 FROM combo_stats
-                ORDER BY review_count_total DESC
+                ORDER BY 
+                    review_count_total DESC, 
+                    LEAST(actor1, actor2, actor3) ASC
                 LIMIT %s
             """
-            params = [blacklist, blacklist, blacklist]
             if genre:
                 params.append(f"%{genre}%")
             params.append(limit)
@@ -897,32 +859,35 @@ class PGService:
 
         rows = PGService._execute_query(sql, tuple(params))
 
-        # 格式化结果
         results = []
         for row in rows or []:
             if size == 2:
-                combo = [row['actor1'], row['actor2']]
+                combo = sorted([row["actor1"], row["actor2"]])
             else:
-                combo = [row['actor1'], row['actor2'], row['actor3']]
+                combo = sorted([row["actor1"], row["actor2"], row["actor3"]])
 
-            # 获取合作电影详情 (取前3部)
             movies = []
-            asin_list = row.get('asin_list', [])
+            asin_list = row.get("asin_list", [])
             if asin_list:
                 sample_asins = asin_list[:3]
-                movies_sql = """
-                    SELECT title, asin
-                    FROM dw.fact_movie
-                    WHERE asin = ANY(%s)
-                """
+                movies_sql = (
+                    "SELECT title, asin FROM dw.fact_movie WHERE asin = ANY(%s)"
+                )
                 movies_rows = PGService._execute_query(movies_sql, (sample_asins,))
                 movies = PGService._format_movies_list(movies_rows or [])
 
-            results.append({
-                "combo": combo,
-                "review_count_total": row['review_count_total'],
-                "movies": movies
-            })
+            results.append(
+                {
+                    "combo": combo,
+                    "review_count_total": row["review_count_total"],
+                    "movies": movies,
+                }
+            )
+
+        # 在 Python 层面再做一次统一排序，无视数据库差异
+        results.sort(
+            key=lambda x: (-x["review_count_total"], x["combo"][0], x["combo"][1])
+        )
 
         return {"results": results}
 
@@ -933,18 +898,8 @@ class PGService:
     def query_movie_lineage(movie_id):
         """
         电影详情与血缘追踪
-        
-        Args:
-            movie_id: 电影 ASIN
-        
-        Returns:
-            {
-                "merged_movie": {"id": "xxx", "title": "xxx", "year": 2001},
-                "source_nodes": [...],
-                "etl_rules_applied": [...]
-            }
         """
-        # 获取主信息
+        # 1. 获取主信息
         movie_sql = """
             SELECT asin AS id, title, release_year AS year
             FROM dw.fact_movie
@@ -955,12 +910,13 @@ class PGService:
         if not movie_info:
             return None
 
-        # 获取来源列表
+        # 2. 获取来源列表
+        # 修正：移除不存在的 source_platform 字段
         source_sql = """
             SELECT 
                 source_asin AS source_id,
                 CONCAT('http://amazon.com/dp/', source_asin) AS url,
-                COALESCE(source_platform, 'Unknown') AS format,
+                'Amazon Page' AS format, 
                 'Raw Data' AS title_on_page
             FROM dw.rel_movie_source
             WHERE main_asin = %s
@@ -970,7 +926,11 @@ class PGService:
         return {
             "merged_movie": movie_info[0],
             "source_nodes": source_info or [],
-            "etl_rules_applied": ["Title Similarity > 0.9", "Year Match", "Director Match"]
+            "etl_rules_applied": [
+                "Title Similarity > 0.9",
+                "Year Match",
+                "Director Match",
+            ],
         }
 
     # =========================================================================
@@ -980,7 +940,7 @@ class PGService:
     def query_etl_summary():
         """
         溯源总览统计
-        
+
         Returns:
             {
                 "total_raw_records": 253059,
@@ -1008,12 +968,12 @@ class PGService:
         """
         hp_result = PGService._execute_query(hp_sql)
         if hp_result:
-            data['harry_potter_stats'] = {
-                "total_versions": hp_result[0].get('total_versions', 0),
-                "merged_pages": hp_result[0].get('merged_pages', 0)
+            data["harry_potter_stats"] = {
+                "total_versions": hp_result[0].get("total_versions", 0),
+                "merged_pages": hp_result[0].get("merged_pages", 0),
             }
         else:
-            data['harry_potter_stats'] = {"total_versions": 0, "merged_pages": 0}
+            data["harry_potter_stats"] = {"total_versions": 0, "merged_pages": 0}
 
         return data
 
@@ -1024,11 +984,11 @@ class PGService:
     def query_system_logs(page=1, size=20):
         """
         获取查询历史日志
-        
+
         Args:
             page: 页码
             size: 每页条数
-        
+
         Returns:
             {
                 "total": 105,
@@ -1041,7 +1001,7 @@ class PGService:
             # 尝试查询真实日志表
             count_sql = "SELECT COUNT(*) AS total FROM system_logs"
             count_result = PGService._execute_query(count_sql)
-            total = count_result[0]['total'] if count_result else 0
+            total = count_result[0]["total"] if count_result else 0
 
             sql = """
                 SELECT id, query_type, params, 
@@ -1053,21 +1013,20 @@ class PGService:
             """
             rows = PGService._execute_query(sql, (size, offset))
 
-            return {
-                "total": total,
-                "rows": rows or []
-            }
+            return {"total": total, "rows": rows or []}
         except Exception:
             # 日志表不存在，返回模拟数据
             return {
                 "total": 1,
-                "rows": [{
-                    "id": 1,
-                    "query_type": "collaborations",
-                    "params": "{type: actor_actor}",
-                    "execution_time_pg": 500,
-                    "execution_time_spark": None,
-                    "execution_time_neo4j": None,
-                    "timestamp": "2023-10-25 14:30:00"
-                }]
+                "rows": [
+                    {
+                        "id": 1,
+                        "query_type": "collaborations",
+                        "params": "{type: actor_actor}",
+                        "execution_time_pg": 500,
+                        "execution_time_spark": None,
+                        "execution_time_neo4j": None,
+                        "timestamp": "2023-10-25 14:30:00",
+                    }
+                ],
             }
