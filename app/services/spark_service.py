@@ -89,6 +89,35 @@ def get_spark_session():
         except Exception as e:
             print(f" [Spark] 数据加载失败: {e}")
 
+    # 2. 初始化评论表 (fact_review)
+
+    try:
+        spark.sql("SELECT 1 FROM fact_review LIMIT 1").collect()
+    except:
+        try:
+            print(" [Spark] 正在初始化评论数据 (fact_review)...")
+            review_path = "C:/data/reviews.parquet"
+
+            if os.path.exists(review_path):
+                # 读取 Parquet
+                df_r = spark.read.parquet(review_path)
+
+                # 确保字段类型正确 (Parquet自带schema，但强转一下更安全)
+                # 列名已经是 product_id 和 score，不需要重命名
+                if "score" in df_r.columns:
+                    df_r = df_r.withColumn("score", col("score").cast("float"))
+
+                df_r.createOrReplaceTempView("fact_review")
+
+                print(" [Spark] 正在缓存评论表 (可能需要几秒钟)...")
+                spark.sql("CACHE TABLE fact_review")
+                count_r = spark.sql("SELECT COUNT(*) FROM fact_review").collect()[0][0]
+                print(f" [Spark] 评论表加载完毕! 共 {count_r} 条。")
+            else:
+                print(f" [Spark] 警告: 找不到 {review_path}，评论相关查询将不可用。")
+
+        except Exception as e:
+            print(f" [Spark] 评论数据加载失败: {e}")
     return spark
 
 
@@ -301,8 +330,6 @@ class SparkService:
     # =========================================================================
     # 2.2 按电影名称查询版本数
     # =========================================================================
-    # 2.2 按电影名称查询版本数
-    # =========================================================================
     @staticmethod
     @measure_time_with_result
     def query_movie_versions(title="", page=1, page_size=20):
@@ -323,8 +350,6 @@ class SparkService:
         total = SparkService._execute_scalar(count_sql)
 
         # 2. 查询数据 (按标题聚合 ASIN)
-        # collect_set(asin): 去重收集该标题下的所有asin
-        # count(asin): 用于排序
         sql = f"""
             SELECT 
                 title,
@@ -350,7 +375,7 @@ class SparkService:
 
             movies_list.append(OrderedDict([("title", row["title"]), ("urls", urls)]))
 
-        # 构造符合目标格式的字典 (execution_time_ms 由装饰器注入)
+        # 构造符合目标格式的字典
         return OrderedDict(
             [("engine", "spark"), ("count", total), ("movies", movies_list)]
         )
@@ -416,22 +441,23 @@ class SparkService:
     def query_actor_stats(actor_name="", page=1, page_size=20):
         """
         演员参演统计 - Spark
-        修正：过滤单字脏数据，响应格式对齐
+        区分 Main Actor (列表首位) 和 Supporting
         """
         safe_name = actor_name.replace("'", "")
         offset = (page - 1) * page_size
 
+        # 清洗表达式: 去除 [' ']
         clean_expr = "trim(regexp_replace(a, \"[\\['\\]]\", ''))"
 
-        # 1. 场景一：未指定演员，返回 Top N
+        # 1. 场景一：未指定演员，返回 Top N (基于总数)
         if not actor_name:
-            # 增加 name LIKE '% %' 过滤单字脏数据
+            # 增加简单过滤
             sql = f"""
                 SELECT {clean_expr} as name, 'Actor' as role_type, COUNT(*) as count
                 FROM fact_movie
                 LATERAL VIEW explode(split(actors, ',')) t AS a
                 WHERE length({clean_expr}) > 3
-                  AND {clean_expr} LIKE '% %'
+                  AND {clean_expr} NOT LIKE '%Report%'
                 GROUP BY {clean_expr}
                 ORDER BY count DESC
                 LIMIT {page_size}
@@ -443,18 +469,36 @@ class SparkService:
             )
 
         # 2. 场景二：指定演员
-        # 2.1 统计总数 (构造 results 列表)
+        first_actor_expr = (
+            "trim(regexp_replace(split(actors, ',')[0], \"[\\['\\]]\", ''))"
+        )
+
+        # 2.1 一次性统计 Main 和 Total
         count_sql = f"""
-            SELECT COUNT(*) as total
+            SELECT 
+                COUNT(*) as total_cnt,
+                SUM(CASE WHEN {first_actor_expr} ILIKE '%{safe_name}%' THEN 1 ELSE 0 END) as main_cnt
             FROM fact_movie
             WHERE actors ILIKE '%{safe_name}%'
         """
-        total = SparkService._execute_scalar(count_sql)
+        row = SparkService._execute_query(count_sql)[0]
+        total_count = int(row["total_cnt"]) if row["total_cnt"] else 0
+        main_count = int(row["main_cnt"]) if row["main_cnt"] else 0
+        supporting_count = total_count - main_count
 
+        # 构造 results
         stats_results = []
-        if total > 0:
+        if main_count > 0:
             stats_results.append(
-                {"name": actor_name, "role_type": "Actor", "count": total}
+                {"name": actor_name, "role_type": "Main Actor", "count": main_count}
+            )
+        if supporting_count > 0:
+            stats_results.append(
+                {
+                    "name": actor_name,
+                    "role_type": "Supporting",
+                    "count": supporting_count,
+                }
             )
 
         # 2.2 获取电影列表
@@ -633,9 +677,7 @@ class SparkService:
     def query_genre_stats(genre_name=None, limit=10, **kwargs):
         """
         电影类别查询 - Spark
-        修正：兼容 genre 参数，添加调试信息
         """
-        # --- [调试区] ---
         fallback_genre = kwargs.get("genre")
         target_genre = genre_name if genre_name else fallback_genre
 
@@ -643,7 +685,7 @@ class SparkService:
         print(f"[DEBUG] Final target_genre: {target_genre}")
         # ---------------
 
-        col_name = "category"  # 确保这里是你 Fact 表中存储类别的真实字段名
+        col_name = "category"
 
         # 1. 判空处理
         if (
@@ -727,8 +769,7 @@ class SparkService:
     @measure_time_with_result
     def query_high_rated(min_score=4.5, page=1, page_size=20):
         """
-        高评分电影查询 - Spark
-        当前状态: Mock模式 (因 fact_review 表尚未加载)
+        高评分电影查询 - Spark (Parquet版)
         """
         offset = (page - 1) * page_size
         limit_needed = offset + page_size
@@ -737,26 +778,24 @@ class SparkService:
         count_sql = f"""
             SELECT COUNT(*) as total 
             FROM fact_movie 
-            WHERE avg_score >= {min_score} AND avg_score <= 5.0
+            WHERE CAST(avg_score AS DOUBLE) >= {min_score} 
+              AND CAST(avg_score AS DOUBLE) <= 5.0
         """
         total = SparkService._execute_scalar(count_sql)
 
-        # 2. 查询数据 (Mock 正向评论数)
-        # ---------------------------------------------------------------------
-        # [MOCK 说明]
-        # 由于 fact_review 表未加载，无法 JOIN 计算。
-        # 使用 RAND() 生成模拟数据，真实场景请 JOIN fact_review 计算。
-        # ---------------------------------------------------------------------
+        # 2. 查询数据
         sql = f"""
             SELECT 
-                title,
-                asin,
-                CAST(avg_score AS FLOAT) as avg_score,
-                -- [MOCK START] 模拟正向评论数
-                CAST(RAND() * 4900 + 100 AS INT) as pos_cnt
-                -- [MOCK END]
-            FROM fact_movie
-            WHERE avg_score >= {min_score} AND avg_score <= 5.0
+                m.title,
+                m.asin,
+                CAST(m.avg_score AS DOUBLE) as avg_score,
+                -- 统计评分大于3.0的评论数
+                COUNT(CASE WHEN r.score > 3.0 THEN 1 END) as pos_cnt
+            FROM fact_movie m
+            LEFT JOIN fact_review r ON m.asin = r.product_id
+            WHERE CAST(m.avg_score AS DOUBLE) >= {min_score} 
+              AND CAST(m.avg_score AS DOUBLE) <= 5.0
+            GROUP BY m.title, m.asin, m.avg_score
             ORDER BY avg_score DESC, pos_cnt DESC, title ASC
             LIMIT {limit_needed}
         """
@@ -869,7 +908,7 @@ class SparkService:
     def query_popular_combos(size=2, genre=None, limit=10):
         """
         最受关注的演员组合排行 - Spark
-        Mock 说明: review_count_total 使用 (合作次数 * 50 + 随机) 模拟
+        真实数据: 关联 fact_review 计算评论总数
         """
         blacklist = [
             "report",
@@ -891,17 +930,24 @@ class SparkService:
             "author",
         ]
 
-        # 构造 NOT LIKE 链
         blacklist_sql = ""
         for term in blacklist:
             blacklist_sql += f" AND trim(actor) NOT ILIKE '%{term}%'"
-        blacklist_sql += " AND length(trim(actor)) > 2 "  # 长度过滤
+        blacklist_sql += " AND length(trim(actor)) > 2 "
 
         genre_clause = ""
         if genre:
             genre_clause = f"AND category ILIKE '%{genre}%'"
 
-        # CTE: 提取干净的演员名单
+        # 1. 预计算每部电影的评论数
+        # 假设 fact_review 已注册, 且列名为 product_id
+        movie_reviews_sql = """
+            SELECT product_id as asin, COUNT(*) as review_cnt 
+            FROM fact_review 
+            GROUP BY product_id
+        """
+
+        # 2. 演员拆分视图
         actor_view = f"""
             SELECT asin, trim(actor) as actor_name
             FROM fact_movie
@@ -911,16 +957,20 @@ class SparkService:
 
         if size == 2:
             sql = f"""
-                WITH clean_actors AS ({actor_view})
+                WITH 
+                movie_rc AS ({movie_reviews_sql}),
+                clean_actors AS ({actor_view})
+                
                 SELECT 
                     t1.actor_name as person1,
                     t2.actor_name as person2,
-                    -- [MOCK START]
-                    CAST(COUNT(DISTINCT t1.asin) * 50 + RAND() * 100 AS INT) as review_count_total,
-                    -- [MOCK END]
+                    -- 统计该组合每部共同电影的评论数之和
+                    SUM(COALESCE(mr.review_cnt, 0)) as review_count_total,
                     collect_set(t1.asin) as asin_list
                 FROM clean_actors t1
                 JOIN clean_actors t2 ON t1.asin = t2.asin
+                -- 关联评论统计
+                LEFT JOIN movie_rc mr ON t1.asin = mr.asin
                 WHERE t1.actor_name < t2.actor_name
                 GROUP BY t1.actor_name, t2.actor_name
                 ORDER BY review_count_total DESC, person1 ASC, person2 ASC
@@ -928,18 +978,20 @@ class SparkService:
             """
         elif size == 3:
             sql = f"""
-                WITH clean_actors AS ({actor_view})
+                WITH 
+                movie_rc AS ({movie_reviews_sql}),
+                clean_actors AS ({actor_view})
+                
                 SELECT 
                     t1.actor_name as person1,
                     t2.actor_name as person2,
                     t3.actor_name as person3,
-                    -- [MOCK START]
-                    CAST(COUNT(DISTINCT t1.asin) * 50 + RAND() * 100 AS INT) as review_count_total,
-                    -- [MOCK END]
+                    SUM(COALESCE(mr.review_cnt, 0)) as review_count_total,
                     collect_set(t1.asin) as asin_list
                 FROM clean_actors t1
                 JOIN clean_actors t2 ON t1.asin = t2.asin
                 JOIN clean_actors t3 ON t1.asin = t3.asin
+                LEFT JOIN movie_rc mr ON t1.asin = mr.asin
                 WHERE t1.actor_name < t2.actor_name AND t2.actor_name < t3.actor_name
                 GROUP BY t1.actor_name, t2.actor_name, t3.actor_name
                 ORDER BY review_count_total DESC, person1 ASC, person2 ASC, person3 ASC

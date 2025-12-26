@@ -411,7 +411,7 @@ class PGService:
 
             movies_list.append(OrderedDict([("title", row["title"]), ("urls", urls)]))
 
-        # 构造符合目标格式的字典 (execution_time_ms 由装饰器注入)
+        # 构造符合目标格式的字典
         return OrderedDict(
             [("engine", "pg"), ("count", total), ("movies", movies_list)]
         )
@@ -474,21 +474,24 @@ class PGService:
     @measure_time_with_result
     def query_actor_stats(actor_name="", page=1, page_size=20):
         """
-        演员参演统计 - PG
-        修正：搜索模式下，将所有匹配结果聚合为一条记录，不再细分具体演员
+        演员主演及参演统计 - PG
+        区分 Main Actor (dw.bridge_movie_lead_actor) 和 Supporting (总数 - 主演)
         """
         offset = (page - 1) * page_size
 
-        # 1. 场景一：未指定演员，返回 Top N 高产演员 (保持原样，用于排行榜)
+        # 定义黑名单，防止脏数据干扰 Top N
+        blacklist_filter = "AND LENGTH(p.person_name) > 2 AND p.person_name NOT ILIKE '%%Report%%' AND p.person_name NOT ILIKE '%%stars%%'"
+
+        # 1. 场景一：未指定演员，返回 Top N 高产演员 (基于总参演数)
         if not actor_name:
-            sql = """
+            sql = f"""
                 SELECT 
                     p.person_name AS name,
-                    'Actor' AS role_type,
+                    'Actor' AS role_type, -- Top N 列表暂不区分主配角，统称 Actor
                     COUNT(DISTINCT b.asin) AS count
                 FROM dw.bridge_movie_actor b
                 JOIN dw.dim_person p ON b.person_id = p.person_id
-                WHERE LENGTH(p.person_name) > 3 AND p.person_name LIKE '% %'
+                WHERE 1=1 {blacklist_filter}
                 GROUP BY p.person_name
                 ORDER BY count DESC
                 LIMIT %s OFFSET %s
@@ -498,29 +501,63 @@ class PGService:
                 [("engine", "pg"), ("results", results or []), ("movies", [])]
             )
 
-        # 2. 场景二：指定演员 (修改核心：聚合统计)
-        # 不再 GROUP BY person_name，而是将所有匹配 "Peter" 的人合并统计
-        # 这样 count 就是所有相关电影的总和，name 直接展示搜索词
-        stats_sql = """
-            SELECT 
-                %s AS name,                -- 直接返回搜索词
-                'Actor' AS role_type,
-                COUNT(DISTINCT b.asin) AS count
+        # 2. 场景二：指定演员 (区分 Main 和 Supporting)
+        target_name = actor_name
+
+        # 2.1 统计总参演数
+        total_sql = """
+            SELECT COUNT(DISTINCT b.asin) AS cnt
             FROM dw.bridge_movie_actor b
             JOIN dw.dim_person p ON b.person_id = p.person_id
             WHERE p.cleaned_name = LOWER(%s) OR p.person_name ILIKE %s
         """
-        # 注意：这里如果 count 为 0，SQL 也会返回一行 count=0，符合预期
-        stats_results = PGService._execute_query(
-            stats_sql, (actor_name, actor_name, f"%{actor_name}%")
+        res_total = PGService._execute_query(
+            total_sql, (target_name, f"%{target_name}%")
         )
+        total_count = res_total[0]["cnt"] if res_total else 0
 
-        # 如果 count 为 0，修正 results 为空列表 (可选，视前端需求而定，这里保留一行显示 count: 0 也可以，但通常没数据就不返回)
-        if stats_results and stats_results[0]["count"] == 0:
-            stats_results = []
+        # 2.2 统计主演数
+        # 使用 bridge_movie_lead_actor 表
+        lead_sql = """
+            SELECT COUNT(DISTINCT la.asin) AS cnt
+            FROM dw.bridge_movie_lead_actor la
+            JOIN dw.dim_person p ON la.person_id = p.person_id
+            WHERE p.cleaned_name = LOWER(%s) OR p.person_name ILIKE %s
+        """
+        res_lead = PGService._execute_query(lead_sql, (target_name, f"%{target_name}%"))
+        main_count = res_lead[0]["cnt"] if res_lead else 0
 
-        # 2.2 获取电影列表 (Movies)
-        # 依然使用反范式表进行快速检索
+        # 2.3 计算配角数 (Supporting)
+        supporting_count = total_count - main_count
+        if supporting_count < 0:
+            supporting_count = 0  # 防御性编程
+
+        # 构造 results 列表
+        stats_results = []
+        if main_count > 0:
+            stats_results.append(
+                {
+                    "name": actor_name,
+                    "role_type": "Main Actor",
+                    "count": int(main_count),
+                }
+            )
+        if supporting_count > 0:
+            stats_results.append(
+                {
+                    "name": actor_name,
+                    "role_type": "Supporting",
+                    "count": int(supporting_count),
+                }
+            )
+
+        if not stats_results and total_count > 0:
+            stats_results.append(
+                {"name": actor_name, "role_type": "Actor", "count": int(total_count)}
+            )
+
+        # 2.4 获取电影列表
+        # 使用反范式表优化查询
         movies_sql = """
             SELECT title, asin
             FROM dw.denorm_movie_details
@@ -530,7 +567,7 @@ class PGService:
             LIMIT %s OFFSET %s
         """
         movies_rows = PGService._execute_query(
-            movies_sql, (f"%{actor_name}%", page_size, offset)
+            movies_sql, (f"%{target_name}%", page_size, offset)
         )
 
         formatted_movies = []
@@ -545,11 +582,7 @@ class PGService:
             )
 
         return OrderedDict(
-            [
-                ("engine", "pg"),
-                ("results", stats_results or []),
-                ("movies", formatted_movies),
-            ]
+            [("engine", "pg"), ("results", stats_results), ("movies", formatted_movies)]
         )
 
     # =========================================================================
@@ -560,7 +593,6 @@ class PGService:
     def query_collaborations(c_type="actor_actor", min_count=3, limit=50):
         """
         查询经常合作的组合 - PG
-        修正：增强脏数据过滤 (JS代码, 评分, UI文案)，统一排序逻辑
         """
         collaboration_type_map = {
             "actor_actor": "actor-actor",
@@ -568,33 +600,73 @@ class PGService:
         }
         target_type = collaboration_type_map.get(c_type, "actor-actor")
 
-        # 定义黑名单过滤条件 (注意: % 在 Python PG 驱动中需转义为 %%)
-        # 过滤: UI文案, 评分, 年份, JS代码片段
-        filter_condition = """
-            AND p1.person_name NOT ILIKE '%%Report%%' 
-            AND p1.person_name NOT ILIKE '%%Read more%%'
-            AND p1.person_name NOT ILIKE '%%Verified Purchase%%'
-            AND p1.person_name NOT ILIKE '%%Helpful%%'
-            AND p1.person_name NOT ILIKE '%%Translate%%'
-            AND p1.person_name NOT ILIKE '%%stars%%'
-            AND p1.person_name NOT ILIKE '%%function%%'
-            AND p1.person_name NOT ILIKE '%%execute%%'
-            AND p1.person_name NOT ILIKE '%%ready)%%'
-            AND p1.person_name NOT ILIKE '%%var %%'
-            AND p1.person_name NOT ILIKE '%%202%%'  -- 过滤 2020-2029 年份
-            
-            AND p2.person_name NOT ILIKE '%%Report%%'
-            AND p2.person_name NOT ILIKE '%%Read more%%'
-            AND p2.person_name NOT ILIKE '%%Verified Purchase%%'
-            AND p2.person_name NOT ILIKE '%%function%%'
-            AND p2.person_name NOT ILIKE '%%execute%%'
-            AND p2.person_name NOT ILIKE '%%stars%%'
-            
-            AND LENGTH(p1.person_name) > 2 AND LENGTH(p2.person_name) > 2
-        """
+        # --- 强力黑名单 ---
+        blacklist_terms = [
+            # 1. 常见 UI 文案
+            "%%stars%%",
+            "%%review%%",
+            "%%purchase%%",
+            "%%helpful%%",
+            "%%comment%%",
+            "%%people found%%",
+            "%%read more%%",
+            "%%edition%%",
+            "%%verified%%",
+            "%%author%%",
+            "%%translate%%",
+            "%%report%%",
+            "%%customer%%",
+            "%%search%%",
+            "%%video%%",
+            "%%image%%",
+            "%%click%%",
+            "%%link%%",
+            "%%profile%%",
+            "%%back to%%",
+            # 2. JavaScript 代码特征 (针对本次发现的脏数据)
+            "%%function%%",
+            "%%var %%",
+            "%%execute%%",
+            "%%ready%%",
+            "%%return%%",
+            "%%script%%",
+            "%%html%%",
+            "%%$this%%",
+            "%%setLangAttr%%",
+            "%%{%%",
+            "%%}%%",
+            # 3. 特殊脏字符
+            "%%cr-a%%",
+            "%%cr-original%%",
+            # 4. 年份数字
+            "%%202%%",
+            "%%201%%",
+            "%%200%%",
+            "%%199%%",
+        ]
+
+        # 构造过滤 SQL 片段函数
+        def build_filter(alias):
+            # 排除黑名单关键词
+            term_filter = " AND ".join(
+                [f"{alias}.person_name NOT ILIKE '{term}'" for term in blacklist_terms]
+            )
+            # 长度限制 (过滤 '1', 'A', 'cr-A' 等短脏数据)
+            length_filter = f" AND LENGTH({alias}.person_name) > 3"
+            # 排除包含过多数字的
+            digit_filter = f" AND {alias}.person_name !~ '[0-9]{{3,}}'"
+            # 排除包含特殊代码符号的
+            code_char_filter = f" AND {alias}.person_name NOT LIKE '%%(%%' AND {alias}.person_name NOT LIKE '%%)%%'"
+
+            return (
+                f" AND {term_filter} {length_filter} {digit_filter} {code_char_filter}"
+            )
 
         if target_type == "director-actor":
             # 导演与演员
+            filter_pd = build_filter("pd")
+            filter_pa = build_filter("pa")
+
             sql = f"""
                 WITH collab AS (
                     SELECT 
@@ -606,8 +678,9 @@ class PGService:
                     JOIN dw.bridge_movie_actor ba ON bd.asin = ba.asin
                     JOIN dw.dim_person pd ON bd.person_id = pd.person_id
                     JOIN dw.dim_person pa ON ba.person_id = pa.person_id
-                    WHERE LENGTH(pd.person_name) > 1 AND LENGTH(pa.person_name) > 1
-                    {filter_condition.replace('p1', 'pd').replace('p2', 'pa')}
+                    WHERE 1=1 
+                    {filter_pd} 
+                    {filter_pa}
                     GROUP BY pd.person_name, pa.person_name
                     HAVING COUNT(DISTINCT bd.asin) >= %s
                 )
@@ -618,7 +691,9 @@ class PGService:
             """
         else:
             # 演员与演员
-            # 关键：使用 name < name 排序，确保与 Spark 字母序一致
+            filter_p1 = build_filter("p1")
+            filter_p2 = build_filter("p2")
+
             sql = f"""
                 WITH collab AS (
                     SELECT 
@@ -631,7 +706,8 @@ class PGService:
                     JOIN dw.dim_person p1 ON b1.person_id = p1.person_id
                     JOIN dw.dim_person p2 ON b2.person_id = p2.person_id
                     WHERE p1.person_name < p2.person_name 
-                    {filter_condition}
+                    {filter_p1} 
+                    {filter_p2}
                     GROUP BY p1.person_name, p2.person_name
                     HAVING COUNT(DISTINCT b1.asin) >= %s
                 )
@@ -649,20 +725,20 @@ class PGService:
             movies_detail = []
 
             if asin_list:
-                # 处理 PG 数组格式
+                # 兼容处理 PG 数组格式
                 current_asins = (
                     asin_list
                     if isinstance(asin_list, list)
                     else asin_list.replace("{", "").replace("}", "").split(",")
                 )
-                # 清洗空值和引号
                 current_asins = [
-                    aid.strip().replace("'", "") for aid in current_asins if aid.strip()
+                    aid.strip().replace("'", "").replace('"', "")
+                    for aid in current_asins
+                    if aid.strip()
                 ]
                 sample_asins = current_asins[:5]
 
                 if sample_asins:
-                    # 使用反范式表查询详情
                     movies_sql = """
                         SELECT title, asin 
                         FROM dw.denorm_movie_details 
@@ -670,7 +746,6 @@ class PGService:
                         ORDER BY release_year DESC
                     """
                     movies_rows = PGService._execute_query(movies_sql, (sample_asins,))
-
                     for m_row in movies_rows or []:
                         movies_detail.append(
                             OrderedDict(
@@ -684,7 +759,6 @@ class PGService:
                             )
                         )
 
-            # 严格排序输出
             results.append(
                 OrderedDict(
                     [
@@ -741,7 +815,7 @@ class PGService:
                 [("count", total), ("engine", "pg"), ("movies", formatted_movies)]
             )
 
-        # 2. 指定类别查询 (Documentary)
+        # 2. 指定类别查询
         clean_genre = str(target_genre).strip()
         print(f"[DEBUG] Executing Filtered Query for: {clean_genre}")
 
@@ -791,7 +865,7 @@ class PGService:
     def query_high_rated(min_score=4.5, page=1, page_size=20):
         """
         高评分电影查询 - PG
-        当前状态: Mock模式 (因 reviews_movies_only.csv 尚未加载到 dw.fact_review)
+        已接入真实表: dw.fact_review (关联键: product_id = asin)
         """
         offset = (page - 1) * page_size
 
@@ -804,21 +878,19 @@ class PGService:
         count_result = PGService._execute_query(count_sql, (min_score,))
         total = count_result[0]["total"] if count_result else 0
 
-        # 2. 查询数据 (Mock 正向评论数)
-        # ---------------------------------------------------------------------
-        # [MOCK 说明]
-        # 由于 dw.fact_review 表尚未建立，此处使用 RANDOM() 模拟 positive_review_count。
-        # 真实环境请使用:
-        # (SELECT COUNT(*) FROM dw.fact_review r WHERE r.asin = m.asin AND r.score > 3.0)
-        # ---------------------------------------------------------------------
+        # 2. 查询数据 (真实计算正向评论数)
+        # 使用子查询计算 score > 3.0 的评论数量
         sql = """
             SELECT 
                 m.title,
                 m.asin,
                 ROUND(m.avg_score::numeric, 1) AS avg_score,
-                -- [MOCK START] 模拟数据: 随机生成 100-5000 之间的数字作为评论数
-                FLOOR(RANDOM() * 4900 + 100)::INT AS positive_review_count
-                -- [MOCK END]
+                (
+                    SELECT COUNT(*)
+                    FROM dw.fact_review r
+                    WHERE r.product_id = m.asin 
+                      AND r.score > 3.0
+                ) AS positive_review_count
             FROM dw.denorm_movie_details m
             WHERE m.avg_score >= %s AND m.avg_score <= 5.0
             ORDER BY m.avg_score DESC, positive_review_count DESC NULLS LAST, m.title ASC
@@ -837,14 +909,13 @@ class PGService:
                             "avg_score",
                             float(row["avg_score"]) if row["avg_score"] else 0.0,
                         ),
-                        # 获取 Mock 的评论数
                         ("positive_review_count", int(row["positive_review_count"])),
                         ("urls", [PGService._build_amazon_url(row["asin"])]),
                     ]
                 )
             )
 
-        # 3. 构造严格响应格式
+        # 3. 构造响应
         return OrderedDict(
             [("engine", "pg"), ("count", total), ("results", formatted_results)]
         )
@@ -946,7 +1017,7 @@ class PGService:
                         ),
                         ("genre", row.get("genre")),
                         ("director", row.get("director")),
-                        ("actor", row.get("actor")),  # [新增]
+                        ("actor", row.get("actor")),
                         ("urls", [PGService._build_amazon_url(row["asin"])]),
                     ]
                 )
@@ -962,9 +1033,9 @@ class PGService:
     def query_popular_combos(size=2, genre=None, limit=10):
         """
         最受关注的演员组合排行 - PG
-        Mock 说明: 由于缺乏真实评论表，review_count_total 使用 (合作次数 * 随机系数) 模拟
+        策略: 弃用脏数据的预聚合表，直接基于 bridge 表进行实时聚合 + 强力清洗 + 真实评论统计
         """
-        # 定义黑名单过滤脏数据
+        # 1. 定义黑名单
         blacklist_terms = [
             "%%stars%%",
             "%%review%%",
@@ -979,18 +1050,27 @@ class PGService:
             "%%translate%%",
             "%%2025%%",
             "%%report%%",
+            "%%customer%%",
+            "%%search%%",
+            "%%see all%%",
+            "%%top reviews%%",
+            "%%video%%",
+            "%%image%%",
         ]
-        # 构造过滤条件
-        filter_sql = " AND " + " AND ".join(
-            [f"p.person_name NOT ILIKE '{term}'" for term in blacklist_terms]
-        )
 
-        # 类别筛选条件
+        # 构造 NOT ILIKE 过滤链
+        def build_filter(alias):
+            return " AND " + " AND ".join(
+                [f"{alias}.person_name NOT ILIKE '{term}'" for term in blacklist_terms]
+            )
+
+        # 2. 类别筛选处理
         genre_join = ""
         genre_where = ""
         params = []
 
         if genre:
+            # 如果指定了类别，需要额外 JOIN 类别桥接表
             genre_join = """
                 JOIN dw.bridge_movie_genre bmg ON t1.asin = bmg.asin
                 JOIN dw.dim_genre dg ON bmg.genre_id = dg.genre_id
@@ -998,46 +1078,58 @@ class PGService:
             genre_where = "AND dg.genre_name ILIKE %s"
             params.append(f"%{genre}%")
 
-        # 根据 size 构建 SQL
+        # 3. 构建 SQL (基于 size)
         if size == 2:
+            # 演员过滤器
+            filter_p1 = build_filter("p1")
+            filter_p2 = build_filter("p2")
+
             sql = f"""
-                WITH combo_stats AS (
+                WITH combo_movies AS (
                     SELECT 
                         p1.person_name AS actor1,
                         p2.person_name AS actor2,
-                        ARRAY_AGG(DISTINCT t1.asin) AS asin_list,
-                        -- [MOCK START] 模拟评论总数: 合作电影数 * (50 + 随机波动)
-                        (COUNT(DISTINCT t1.asin) * 50 + FLOOR(RANDOM() * 100))::INT AS review_count_total
-                        -- [MOCK END]
+                        ARRAY_AGG(DISTINCT t1.asin) AS asin_list
                     FROM dw.bridge_movie_actor t1
+                    -- 自连接找到同一部电影的另一个演员
                     JOIN dw.bridge_movie_actor t2 ON t1.asin = t2.asin AND t1.person_id < t2.person_id
                     JOIN dw.dim_person p1 ON t1.person_id = p1.person_id
                     JOIN dw.dim_person p2 ON t2.person_id = p2.person_id
                     {genre_join}
                     WHERE LENGTH(p1.person_name) > 2 AND LENGTH(p2.person_name) > 2
-                      {filter_sql.replace('p.', 'p1.')}
-                      {filter_sql.replace('p.', 'p2.')}
+                      {filter_p1}
+                      {filter_p2}
                       {genre_where}
                     GROUP BY p1.person_name, p2.person_name
                 )
-                SELECT actor1, actor2, review_count_total, asin_list
-                FROM combo_stats
+                SELECT 
+                    actor1, 
+                    actor2, 
+                    asin_list,
+                    -- [真实统计] 统计该组合所有电影的评论总数 (利用索引扫描 fact_review)
+                    (
+                        SELECT COUNT(*) 
+                        FROM dw.fact_review r 
+                        WHERE r.product_id = ANY(combo_movies.asin_list)
+                    ) AS review_count_total
+                FROM combo_movies
                 ORDER BY review_count_total DESC, LEAST(actor1, actor2) ASC
                 LIMIT %s
             """
             params.append(limit)
 
         elif size == 3:
+            filter_p1 = build_filter("p1")
+            filter_p2 = build_filter("p2")
+            filter_p3 = build_filter("p3")
+
             sql = f"""
-                WITH combo_stats AS (
+                WITH combo_movies AS (
                     SELECT 
                         p1.person_name AS actor1,
                         p2.person_name AS actor2,
                         p3.person_name AS actor3,
-                        ARRAY_AGG(DISTINCT t1.asin) AS asin_list,
-                        -- [MOCK START]
-                        (COUNT(DISTINCT t1.asin) * 50 + FLOOR(RANDOM() * 100))::INT AS review_count_total
-                        -- [MOCK END]
+                        ARRAY_AGG(DISTINCT t1.asin) AS asin_list
                     FROM dw.bridge_movie_actor t1
                     JOIN dw.bridge_movie_actor t2 ON t1.asin = t2.asin AND t1.person_id < t2.person_id
                     JOIN dw.bridge_movie_actor t3 ON t1.asin = t3.asin AND t2.person_id < t3.person_id
@@ -1046,14 +1138,20 @@ class PGService:
                     JOIN dw.dim_person p3 ON t3.person_id = p3.person_id
                     {genre_join}
                     WHERE LENGTH(p1.person_name) > 2 AND LENGTH(p2.person_name) > 2 AND LENGTH(p3.person_name) > 2
-                      {filter_sql.replace('p.', 'p1.')}
-                      {filter_sql.replace('p.', 'p2.')}
-                      {filter_sql.replace('p.', 'p3.')}
+                      {filter_p1}
+                      {filter_p2}
+                      {filter_p3}
                       {genre_where}
                     GROUP BY p1.person_name, p2.person_name, p3.person_name
                 )
-                SELECT actor1, actor2, actor3, review_count_total, asin_list
-                FROM combo_stats
+                SELECT 
+                    actor1, actor2, actor3, asin_list,
+                    (
+                        SELECT COUNT(*) 
+                        FROM dw.fact_review r 
+                        WHERE r.product_id = ANY(combo_movies.asin_list)
+                    ) AS review_count_total
+                FROM combo_movies
                 ORDER BY review_count_total DESC, LEAST(actor1, actor2, actor3) ASC
                 LIMIT %s
             """
@@ -1061,30 +1159,38 @@ class PGService:
         else:
             return OrderedDict([("engine", "pg"), ("results", [])])
 
+        # 4. 执行查询
         rows = PGService._execute_query(sql, tuple(params))
 
+        # 5. 格式化结果
         results = []
         for row in rows or []:
+            # 构造组合列表
             if size == 2:
                 combo = sorted([row["actor1"], row["actor2"]])
             else:
                 combo = sorted([row["actor1"], row["actor2"], row["actor3"]])
 
+            # 获取电影详情 (前3部代表作)
             movies = []
             asin_list = row.get("asin_list", [])
             if asin_list:
-                # 获取反范式表中的详情
+                # 处理 PG 数组格式 {}
                 current_asins = (
                     asin_list
                     if isinstance(asin_list, list)
                     else asin_list.replace("{", "").replace("}", "").split(",")
                 )
+                # 清洗 ASIN 字符串
                 current_asins = [
-                    aid.strip().replace("'", "") for aid in current_asins if aid.strip()
+                    aid.strip().replace("'", "").replace('"', "")
+                    for aid in current_asins
+                    if aid.strip()
                 ]
                 sample_asins = current_asins[:3]
 
                 if sample_asins:
+                    # 使用 denorm 表获取标题和URL
                     m_sql = """
                         SELECT title, asin 
                         FROM dw.denorm_movie_details 
@@ -1121,8 +1227,10 @@ class PGService:
     # =========================================================================
     @staticmethod
     def query_movie_lineage(movie_id):
-        """电影详情与血缘追踪"""
-        # 查询合并后的电影主信息
+        """
+        电影详情与血缘追踪 - 真实数据版
+        """
+        # 1. 查询合并后的电影主信息
         movie_sql = "SELECT asin AS id, title, release_year AS year FROM dw.fact_movie WHERE asin = %s"
         movie_info = PGService._execute_query(movie_sql, (movie_id,))
 
@@ -1130,7 +1238,9 @@ class PGService:
             return None
 
         movie_data = movie_info[0]
-        # 查询来源节点 (原始网页来源)
+
+        # 2. 查询来源节点
+        # 从 rel_movie_source 获取合并前的来源 ASIN
         source_sql = """
             SELECT 
                 source_asin AS source_id,
@@ -1140,6 +1250,7 @@ class PGService:
         """
         source_nodes = PGService._execute_query(source_sql, (movie_id,))
 
+        # 兜底逻辑：如果血缘表无数据，构造当前ASIN为来源
         if not source_nodes:
             source_nodes = [
                 {
@@ -1147,12 +1258,32 @@ class PGService:
                     "url": f"http://amazon.com/dp/{movie_id}",
                 }
             ]
-        # [MOCK] 构造时间血缘 (source_releaseDate)
-        source_releaseDate = [{"source": "User Review Timestamp"}]
 
-        # [MOCK] 构造人名合并血缘 (source_personName)
-        source_personName = [{"string": "Credits Section (OCR)"}]
+        # 3. [真实数据] 查询上映时间来源血缘
+        # 表: dw.rel_release_date_source
+        date_lineage_sql = """
+            SELECT source_platform AS source
+            FROM dw.rel_release_date_source
+            WHERE asin = %s
+        """
+        date_rows = PGService._execute_query(date_lineage_sql, (movie_id,))
 
+        # 如果没有记录，返回空列表
+        source_releaseDate = date_rows if date_rows else []
+
+        # 4. [真实数据] 查询人名合并血缘
+        # 表: dw.rel_person_name_lineage
+        person_lineage_sql = """
+            SELECT DISTINCT original_name AS string
+            FROM dw.rel_person_name_lineage
+            WHERE product_id = %s
+            LIMIT 50  -- 限制条数防止过多
+        """
+        person_rows = PGService._execute_query(person_lineage_sql, (movie_id,))
+
+        source_personName = person_rows if person_rows else []
+
+        # 5. 构造最终响应
         return {
             "merged_movie": movie_data,
             "source_nodes": source_nodes,
