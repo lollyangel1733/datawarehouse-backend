@@ -778,6 +778,10 @@ class PGService:
     @staticmethod
     @measure_time_with_result
     def query_genre_stats(genre_name=None, limit=10, **kwargs):
+        """
+        电影类别统计
+        """
+        target_genre = genre_name
 
         # 1. 判空处理：如果最终没有获取到类别名，返回全站数据
         if (
@@ -785,12 +789,14 @@ class PGService:
             or str(target_genre).strip() == ""
             or str(target_genre).lower() == "none"
         ):
-            print("[DEBUG] Target genre is Empty/None -> Returning ALL movies")
+            # print("[DEBUG] Target genre is Empty/None -> Returning ALL movies")
 
+            # 统计全表总数
             count_sql = "SELECT COUNT(*) AS total FROM dw.denorm_movie_details"
             count_result = PGService._execute_query(count_sql)
             total = count_result[0]["total"] if count_result else 0
 
+            # 查询全表 Top 电影
             movies_sql = """
                 SELECT title, asin
                 FROM dw.denorm_movie_details
@@ -812,12 +818,16 @@ class PGService:
                 )
 
             return OrderedDict(
-                [("count", total), ("engine", "pg"), ("movies", formatted_movies)]
+                [
+                    ("count", total),
+                    # ("engine", "pg"), # 装饰器会自动覆盖/添加这个字段，这里写不写都行
+                    ("movies", formatted_movies),
+                ]
             )
 
         # 2. 指定类别查询
         clean_genre = str(target_genre).strip()
-        print(f"[DEBUG] Executing Filtered Query for: {clean_genre}")
+        # print(f"[DEBUG] Executing Filtered Query for: {clean_genre}")
 
         # 2.1 统计该类别下的电影总数
         count_sql = """
@@ -825,10 +835,8 @@ class PGService:
             FROM dw.denorm_movie_details
             WHERE genre_names ILIKE %s
         """
-        # 使用 %Param% 进行模糊匹配
         count_result = PGService._execute_query(count_sql, (f"%{clean_genre}%",))
         total = count_result[0]["total"] if count_result else 0
-        print(f"[DEBUG] Count Result: {total}")
 
         # 2.2 查询该类别的电影列表
         movies_sql = """
@@ -854,7 +862,11 @@ class PGService:
 
         # 3. 构造响应
         return OrderedDict(
-            [("count", total), ("engine", "pg"), ("movies", formatted_movies)]
+            [
+                ("count", total),
+                # ("engine", "pg"),
+                ("movies", formatted_movies),
+            ]
         )
 
     # =========================================================================
