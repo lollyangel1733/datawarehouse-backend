@@ -62,3 +62,73 @@ class Timer:
         self.elapsed_ms = round((self.end_time - self.start_time) * 1000, 2)
         print(f"[Timer] {self.name} completed in {self.elapsed_ms}ms")
         return False
+    
+
+# app/utils/timer.py - 在现有代码后面添加
+
+def measure_time_with_result_engine(engine_name):
+    """装饰器工厂：为不同引擎创建计时装饰器"""
+    def decorator(func):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            start_time = time.perf_counter()
+            query_description = func.__name__
+            status = "SUCCESS"
+            error_message = None
+            row_count = 0
+
+            try:
+                result = func(*args, **kwargs)
+
+                if isinstance(result, dict):
+                    if "results" in result:
+                        row_count = (
+                            len(result["results"])
+                            if isinstance(result["results"], list)
+                            else 0
+                        )
+                    elif "rows" in result:
+                        row_count = (
+                            len(result["rows"]) if isinstance(result["rows"], list) else 0
+                        )
+                elif isinstance(result, list):
+                    row_count = len(result)
+
+            except Exception as e:
+                status = "FAILED"
+                error_message = str(e)
+                result = {"error": str(e), "results": []}
+
+            end_time = time.perf_counter()
+            execution_time_ms = round((end_time - start_time) * 1000, 2)
+
+            try:
+                PGService._log_query(  # 👈 复用你现有的方法
+                    query_description=query_description,
+                    execution_time_ms=execution_time_ms,
+                    status=status,
+                    row_count=row_count,
+                    error_message=error_message,
+                    params=str(kwargs) if kwargs else str(args),
+                    engine_name=engine_name,  # 👈 只传入不同的引擎名
+                )
+            except Exception as log_error:
+                print(f"日志记录失败: {log_error}")
+
+            if isinstance(result, dict):
+                result["engine"] = engine_name.lower().replace(" ", "")
+                result["execution_time_ms"] = execution_time_ms
+                return result
+
+            return {
+                "engine": engine_name.lower().replace(" ", ""),
+                "execution_time_ms": execution_time_ms,
+                "results": result if result else [],
+            }
+
+        return wrapper
+    return decorator
+
+# 创建专用装饰器
+measure_time_spark = measure_time_with_result_engine("Spark")
+measure_time_neo4j = measure_time_with_result_engine("Neo4j")
