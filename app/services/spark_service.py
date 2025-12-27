@@ -668,6 +668,71 @@ class SparkService:
             )
 
         return OrderedDict([("engine", "spark"), ("results", results)])
+    
+#################################################
+# 2.5预聚合版
+#################################################
+#     @staticmethod
+# @measure_time_with_result
+# def query_collaborations(c_type="actor_actor", min_count=3, limit=50):
+#     """
+#     查询经常合作的组合 - Spark (使用预聚合表)
+#     """
+#     collaboration_type_map = {
+#         "actor_actor": "actor-actor",
+#         "director_actor": "director-actor",
+#     }
+#     target_type = collaboration_type_map.get(c_type, "actor-actor")
+
+#     sql = f"""
+#         SELECT 
+#             dp1.person_name AS person1,
+#             dp2.person_name AS person2,
+#             apc.movie_count AS collab_count
+#         FROM agg_person_collaboration apc
+#         JOIN dim_person dp1 ON apc.person1_id = dp1.person_id
+#         JOIN dim_person dp2 ON apc.person2_id = dp2.person_id
+#         WHERE apc.collaboration_type = '{target_type}'
+#           AND apc.movie_count >= {min_count}
+#         ORDER BY apc.movie_count DESC, dp1.person_name ASC, dp2.person_name ASC
+#         LIMIT {limit}
+#     """
+
+#     rows = SparkService._execute_query(sql)
+
+#     results = []
+#     for row in rows:
+#         # 获取合作电影样例
+#         movies_sql = f"""
+#             SELECT DISTINCT title, asin
+#             FROM fact_movie 
+#             WHERE (actors LIKE '%{row["person1"]}%' AND actors LIKE '%{row["person2"]}%')
+#                OR (directors LIKE '%{row["person1"]}%' AND actors LIKE '%{row["person2"]}%')
+#                OR (actors LIKE '%{row["person1"]}%' AND directors LIKE '%{row["person2"]}%')
+#             ORDER BY release_year DESC
+#             LIMIT 5
+#         """
+        
+#         movies_rows = SparkService._execute_query(movies_sql)
+#         movies_detail = []
+#         for m_row in movies_rows:
+#             movies_detail.append(
+#                 OrderedDict([
+#                     ("title", m_row["title"]),
+#                     ("urls", [SparkService._build_amazon_url(m_row.get("asin", ""))]),
+#                 ])
+#             )
+
+#         results.append(
+#             OrderedDict([
+#                 ("collab_count", int(row["collab_count"])),
+#                 ("movies", movies_detail),
+#                 ("person1", row["person1"]),
+#                 ("person2", row["person2"]),
+#             ])
+#         )
+
+#     return OrderedDict([("engine", "spark"), ("results", results)])
 
     # =========================================================================
     # 2.6 电影类别查询统计
@@ -1049,3 +1114,166 @@ class SparkService:
             )
 
         return OrderedDict([("engine", "spark"), ("results", results)])
+
+#################################################
+# 2.9预聚合版
+#################################################
+# @staticmethod
+# @measure_time_with_result
+# def query_popular_combos(size=2, genre=None, limit=10):
+#     """
+#     最受关注的演员组合排行 - Spark (基于预聚合表逻辑)
+#     """
+#     if size == 2:
+#         if genre:
+#             # 按类型查询二人组合
+#             sql = f"""
+#                 WITH combo_reviews AS (
+#                     SELECT 
+#                         dp1.person_name AS actor1,
+#                         dp2.person_name AS actor2,
+#                         adg.movie_count,
+#                         -- 统计该组合的评论总数
+#                         COALESCE(SUM(mr.review_cnt), 0) AS review_count_total
+#                     FROM agg_actor_duo_by_genre adg
+#                     JOIN dim_genre dg ON adg.genre_id = dg.genre_id
+#                     JOIN dim_person dp1 ON adg.actor1_id = dp1.person_id
+#                     JOIN dim_person dp2 ON adg.actor2_id = dp2.person_id
+#                     LEFT JOIN (
+#                         SELECT product_id, COUNT(*) as review_cnt 
+#                         FROM fact_review 
+#                         GROUP BY product_id
+#                     ) mr ON EXISTS (
+#                         SELECT 1 FROM fact_movie fm 
+#                         WHERE fm.asin = mr.product_id 
+#                           AND fm.actors LIKE CONCAT('%', dp1.person_name, '%')
+#                           AND fm.actors LIKE CONCAT('%', dp2.person_name, '%')
+#                     )
+#                     WHERE dg.genre_name LIKE '%{genre}%'
+#                     GROUP BY dp1.person_name, dp2.person_name, adg.movie_count
+#                 )
+#                 SELECT actor1, actor2, review_count_total
+#                 FROM combo_reviews
+#                 ORDER BY review_count_total DESC, actor1 ASC, actor2 ASC
+#                 LIMIT {limit}
+#             """
+#         else:
+#             # 不限类型的二人组合
+#             sql = f"""
+#                 WITH combo_reviews AS (
+#                     SELECT 
+#                         dp1.person_name AS actor1,
+#                         dp2.person_name AS actor2,
+#                         apc.movie_count,
+#                         -- 统计该组合的评论总数
+#                         COALESCE(SUM(mr.review_cnt), 0) AS review_count_total
+#                     FROM agg_person_collaboration apc
+#                     JOIN dim_person dp1 ON apc.person1_id = dp1.person_id
+#                     JOIN dim_person dp2 ON apc.person2_id = dp2.person_id
+#                     LEFT JOIN (
+#                         SELECT product_id, COUNT(*) as review_cnt 
+#                         FROM fact_review 
+#                         GROUP BY product_id
+#                     ) mr ON EXISTS (
+#                         SELECT 1 FROM fact_movie fm 
+#                         WHERE fm.asin = mr.product_id 
+#                           AND fm.actors LIKE CONCAT('%', dp1.person_name, '%')
+#                           AND fm.actors LIKE CONCAT('%', dp2.person_name, '%')
+#                     )
+#                     WHERE apc.collaboration_type = 'actor-actor'
+#                     GROUP BY dp1.person_name, dp2.person_name, apc.movie_count
+#                 )
+#                 SELECT actor1, actor2, review_count_total
+#                 FROM combo_reviews
+#                 ORDER BY review_count_total DESC, actor1 ASC, actor2 ASC
+#                 LIMIT {limit}
+#             """
+            
+#     elif size == 3:
+#         # 三人组合（实时计算，但使用干净数据逻辑）
+#         genre_clause = f"AND category LIKE '%{genre}%'" if genre else ""
+        
+#         sql = f"""
+#             WITH 
+#             movie_reviews AS (
+#                 SELECT product_id as asin, COUNT(*) as review_cnt 
+#                 FROM fact_review 
+#                 GROUP BY product_id
+#             ),
+#             clean_actors AS (
+#                 SELECT asin, trim(actor) as actor_name
+#                 FROM fact_movie
+#                 LATERAL VIEW explode(split(regexp_replace(actors, \"[\\['\\]]\", ''), ',')) t AS actor
+#                 WHERE length(trim(actor)) > 3
+#                   AND trim(actor) NOT LIKE '%review%'
+#                   AND trim(actor) NOT LIKE '%helpful%'
+#                   AND trim(actor) NOT LIKE '%2025%'
+#                   AND trim(actor) NOT LIKE '%function%'
+#                   AND trim(actor) NOT LIKE '%report%'
+#                   {genre_clause}
+#             )
+#             SELECT 
+#                 t1.actor_name as actor1,
+#                 t2.actor_name as actor2,
+#                 t3.actor_name as actor3,
+#                 SUM(COALESCE(mr.review_cnt, 0)) as review_count_total,
+#                 collect_set(t1.asin) as asin_list
+#             FROM clean_actors t1
+#             JOIN clean_actors t2 ON t1.asin = t2.asin
+#             JOIN clean_actors t3 ON t1.asin = t3.asin
+#             LEFT JOIN movie_reviews mr ON t1.asin = mr.asin
+#             WHERE t1.actor_name < t2.actor_name AND t2.actor_name < t3.actor_name
+#             GROUP BY t1.actor_name, t2.actor_name, t3.actor_name
+#             ORDER BY review_count_total DESC, actor1 ASC, actor2 ASC, actor3 ASC
+#             LIMIT {limit}
+#         """
+#     else:
+#         return OrderedDict([("engine", "spark"), ("results", [])])
+
+#     rows = SparkService._execute_query(sql)
+
+#     results = []
+#     for row in rows:
+#         if size == 2:
+#             combo = sorted([row["actor1"], row["actor2"]])
+#             # 获取该组合的电影
+#             movies_sql = f"""
+#                 SELECT DISTINCT title, asin
+#                 FROM fact_movie 
+#                 WHERE actors LIKE '%{row["actor1"]}%' 
+#                   AND actors LIKE '%{row["actor2"]}%'
+#                 ORDER BY release_year DESC
+#                 LIMIT 3
+#             """
+#         else:
+#             combo = sorted([row["actor1"], row["actor2"], row["actor3"]])
+#             # 处理三人组合的电影列表
+#             asin_list = row.get("asin_list", [])
+#             if asin_list:
+#                 clean_asins = [aid.replace("'", "") for aid in asin_list]
+#                 sample_asins = clean_asins[:3]
+#                 ids_str = ",".join([f"'{aid}'" for aid in sample_asins])
+#                 movies_sql = f"SELECT title, asin FROM fact_movie WHERE asin IN ({ids_str})"
+#             else:
+#                 movies_sql = None
+
+#         movies = []
+#         if movies_sql:
+#             movies_rows = SparkService._execute_query(movies_sql)
+#             for m_row in movies_rows:
+#                 movies.append(
+#                     OrderedDict([
+#                         ("title", m_row["title"]),
+#                         ("urls", [SparkService._build_amazon_url(m_row.get("asin", ""))]),
+#                     ])
+#                 )
+
+#         results.append(
+#             OrderedDict([
+#                 ("combo", combo),
+#                 ("review_count_total", int(row["review_count_total"])),
+#                 ("movies", movies),
+#             ])
+#         )
+
+#     return OrderedDict([("engine", "spark"), ("results", results)])
